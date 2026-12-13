@@ -1398,6 +1398,7 @@
   "CI canceled": "CI 已取消",
   "{status} for {sha}. Click to see the pipeline.": "{sha} 的状态：{status}。点击查看流水线。",
   "Open {ref}: {title}": "打开 {ref}：{title}",
+  "Hide {ref}": "隐藏 {ref}",
   "Create a {noun} for {branch}": "为 {branch} 创建{noun}",
   "Create MR": "创建 MR",
   "Create PR": "创建 PR",

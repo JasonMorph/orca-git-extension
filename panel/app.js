@@ -253,7 +253,7 @@ const state = {
   commitDraft: '',
   amend: false,
   sheets: [],
-  branchMr: { key: '', at: 0, seq: 0, pending: false, answer: null } // the open merge requests of the checked-out branch (the branch row's button or pill)
+  branchMr: { key: '', at: 0, seq: 0, pending: false, answer: null, closed: new Set() } // the open merge requests of the checked-out branch (the branch row's button or pill)
 }
 
 /* =========================================================================
@@ -2324,12 +2324,14 @@ async function renderView({ force = false } = {}) {
   const typing = document.activeElement?.matches?.('input, textarea') ? document.activeElement : null
   const loading = main.querySelector('.loading')
   if (!state.repo) {
+    renderSeq++ // a view still on its way must not land over this page
     clear(main).append(emptyRepo())
     return
   }
   if (state.loadingRepo) return showLoadingSkeleton()
   document.body.classList.remove('is-loading-repo')
   if (!state.status) {
+    renderSeq++
     clear(main).append(
       h('div', { class: 'empty' }, icon('alert', 28), h('div', null, /not a git repository/i.test(state.statusError || '') || !state.statusError ? t('Not a Git repository') : t('Could not read this repository')), h('div', { class: 'dim mono', style: { marginTop: '6px' } }, state.statusError || state.repo))
     )
@@ -2362,7 +2364,7 @@ async function renderView({ force = false } = {}) {
       lastTabRendered = state.tab
     } else
       placeholder = setTimeout(() => {
-        if (state.tab !== snapKey.split('|').pop()) return
+        if (seq !== renderSeq || state.tab !== snapKey.split('|').pop()) return
         clear(main).append(h('div', { class: 'view skeleton-list' }, Array.from({ length: 10 }, (_, i) => h('div', { class: 'skeleton-row', style: { animationDelay: `${i * 40}ms` } }, h('span', { class: 'dot' }), h('span', { class: 'bar', style: { width: `${35 + ((i * 37) % 45)}%` } })))))
       }, 80)
   }
@@ -2373,6 +2375,7 @@ async function renderView({ force = false } = {}) {
   try {
     el = await views[state.tab]()
   } catch (e) {
+    if (seq !== renderSeq) return // an older draw that failed: its error page would take the search box in use
     el = h('div', { class: 'view' }, state.tab === 'history' && searchBox && h('div', { class: 'history-bar' }, h('div', { class: 'graph-search-wrap' }, searchBox, iconBtn('x', t('Clear search'), () => ((searchBox.value = ''), (state.history.search = ''), resetHistory(), renderView()), { class: 'icon-btn search-clear' }))), h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message)))
   }
   clearTimeout(placeholder)
@@ -2419,6 +2422,7 @@ function applyViewRestore() {
 function showLoadingSkeleton() {
   const main = $('#main')
   if (!main) return
+  renderSeq++ // a view of the project left behind, still on its way, must not land over this
   const rows = (n, w0 = 35) => Array.from({ length: n }, (_, i) => h('div', { class: 'skeleton-row', style: { animationDelay: `${i * 40}ms` } }, h('span', { class: 'dot' }), h('span', { class: 'bar', style: { width: `${w0 + ((i * 37) % 45)}%` } })))
   clear(main).append(h('div', { class: 'view skeleton-list repo-loading' }, h('div', { class: 'skeleton-bar-row' }, h('span', { class: 'bar wide' }), h('span', { class: 'bar short' })), rows(16)))
   const side = document.getElementById('side')
@@ -3733,12 +3737,19 @@ function loadMoreSentinel() {
 
 async function viewHistory() {
   const H = state.history
+  const seq = renderSeq
   if (!H.commits.length && !H.done) await loadHistory()
   else if (H.stale) {
     H.stale = false
     reloadHistoryQuietly()
   }
-  if (!state.refs) state.refs = await call('refs').catch(() => null)
+  // overtaken while waiting (another project, a newer draw): building on would take the rows now on screen
+  if (seq !== renderSeq) return h('div', { class: 'view' })
+  if (!state.refs) {
+    const refs = await call('refs').catch(() => null)
+    if (seq !== renderSeq) return h('div', { class: 'view' }) // nor are these the refs of the project now shown
+    state.refs = refs
+  }
   if (state.refs) state.localNames = new Set(state.refs.local.map((b) => b.name))
   const root = h('div', { class: 'view', style: { paddingTop: '8px' } })
   H.mode = 'all'
@@ -7686,17 +7697,40 @@ async function reviewDetailSheet(it, tab = 'overview') {
     clear(pane).append(id === 'commits' ? commitsPane() : overviewPane())
   }
 
+  // Comments that land while the detail is open show by themselves: it is read again every minute while the
+  // panel is in view, and when the panel comes back into view (a hidden Orca tab may only shrink to nothing,
+  // so a resize counts). Only the Activity block is redrawn, so the tab, the scroll and the ticked merge options stay.
+  let rereading = false
+  let rereadAt = Date.now()
+  const rereadStop = () => (clearInterval(rereadTimer), document.removeEventListener('visibilitychange', reread), window.removeEventListener('resize', reread))
+  async function reread(ev) {
+    if (!state.sheets.includes(sheet)) return rereadStop()
+    // a resize comes in bursts while a pane is dragged: one read per 10 s from those
+    if (rereading || !isShown() || (ev?.type === 'resize' && Date.now() - rereadAt < 10000)) return
+    rereading = true
+    rereadAt = Date.now()
+    try {
+      const now = await request('reviews.detail', { ...it, ci: undefined }, 90000)
+      // shortcut: fewer comments than shown is taken as a comments request that failed (the worker answers with what it
+      // got), so a deleted comment stays until the detail is reopened; have the worker say whether it read them all if that matters
+      if (now.comments.length < d.comments.length || JSON.stringify(now.comments) === JSON.stringify(d.comments)) return
+      d.comments = now.comments
+      pane.querySelector('.mrd-activity')?.replaceWith(activityBlock())
+    } catch {
+      // not answered this time: the comments shown stay, the next minute asks again
+    } finally {
+      rereading = false
+    }
+  }
+  const rereadTimer = setInterval(reread, 60000)
+  document.addEventListener('visibilitychange', reread)
+  window.addEventListener('resize', reread)
+
   function person(name, extra) {
     return h('div', { class: 'mrd-person' }, h('span', { class: 'mrd-avatar' }, initials(name)), h('span', { class: 'grow ellipsis' }, name), extra)
   }
-  function overviewPane() {
-    const left = h(
-      'div',
-      { class: 'mrd-main' },
-      h('div', { class: 'mrd-desc' }, h('div', { class: 'mrd-label' }, t('Description')), d.body.trim() ? mdRender(d.body) : h('div', { class: 'dim' }, t('No description'))),
-      mergeWidget()
-    )
-    const activity = h(
+  function activityBlock() {
+    return h(
       'div',
       { class: 'mrd-activity' },
       h('div', { class: 'section-head mrd-sec' }, t('Activity'), h('span', { class: 'count' }, d.comments.length)),
@@ -7728,6 +7762,15 @@ async function reviewDetailSheet(it, tab = 'overview') {
           )
         : h('div', { class: 'dim mrd-none' }, t('No comments yet'))
     )
+  }
+  function overviewPane() {
+    const left = h(
+      'div',
+      { class: 'mrd-main' },
+      h('div', { class: 'mrd-desc' }, h('div', { class: 'mrd-label' }, t('Description')), d.body.trim() ? mdRender(d.body) : h('div', { class: 'dim' }, t('No description'))),
+      mergeWidget()
+    )
+    const activity = activityBlock()
     const stateIcon = (s) => (s === 'approved' ? h('span', { class: 'mrd-rs ok', title: t('Approved') }, icon('check', 12)) : s === 'changes' ? h('span', { class: 'mrd-rs bad', title: t('Requested changes') }, icon('x', 12)) : h('span', { class: 'mrd-rs', title: t('Waiting') }, icon('minus', 12)))
     const side = h(
       'aside',
@@ -8287,14 +8330,22 @@ async function loadBranchMr({ force = false } = {}) {
 function branchMrChip() {
   const { answer, key } = state.branchMr
   if (!answer?.eligible || key !== branchMrKey()) return null
-  const [first] = answer.items || []
+  // A pill closed by hand (its merge request was merged or closed elsewhere and the lookup has not caught up, or
+  // cannot) stays away until the panel is loaded again, so the Create button is back at once.
+  const items = (answer.items || []).filter((i) => !state.branchMr.closed.has(i.url))
+  const [first] = items
   if (first)
     return h(
-      'button',
-      { class: 'pill mr-pill', title: t('Open {ref}: {title}', { ref: mrRef(first), title: first.title || '' }), onClick: () => openBranchMr(first) },
-      mrRef(first),
-      first.draft && h('span', null, ' ' + t('Draft')),
-      answer.items.length > 1 && h('span', { class: 'dim' }, ` +${answer.items.length - 1}`)
+      'span',
+      { class: 'mr-pill-wrap' },
+      h(
+        'button',
+        { class: 'pill mr-pill', title: t('Open {ref}: {title}', { ref: mrRef(first), title: first.title || '' }), onClick: () => openBranchMr(first) },
+        mrRef(first),
+        first.draft && h('span', null, ' ' + t('Draft')),
+        items.length > 1 && h('span', { class: 'dim' }, ` +${items.length - 1}`)
+      ),
+      h('button', { class: 'mr-pill-x', title: t('Hide {ref}', { ref: mrRef(first) }), 'aria-label': t('Hide {ref}', { ref: mrRef(first) }), onClick: () => (state.branchMr.closed.add(first.url), renderHeader(), loadBranchMr({ force: true })) }, icon('x', 11))
     )
   const noun = answer.kind === 'gitlab' ? t('merge request') : t('pull request')
   return h('button', { class: 'rov-nav-btn mr-create-btn', title: t('Create a {noun} for {branch}', { noun, branch: state.status.branch }), onClick: () => mergeRequestDialog(undefined, undefined, false, { fromButton: true }) }, icon('pr', 12), h('span', { class: 'rov-nav-t' }, answer.kind === 'gitlab' ? t('Create MR') : t('Create PR')))
@@ -9037,7 +9088,25 @@ if (hasOrca) {
     // shown now: at once; hidden (another tab in front, Orca brings this one up next): when it shows
     window.orca.plugin?.on?.('ui.show', (ui = {}) => (isShown() ? applyUi(ui) : (queuedUi = ui)))
     // the status bar's ↻ checked MR / PR now: an open MR / PR tab reads the new list
-    window.orca.plugin?.on?.('reviews.changed', () => (loadBranchMr({ force: true }), state.tab === 'reviews' && loadReviews(true, true).then(() => renderView({ force: true }), () => {})))
+    // The worker has a newer list: it is the shared answer now, so no Refresh (which would read the hosts once more).
+    // On another tab the badge follows it; a hidden panel marks what it keeps as old and reads when MR / PR opens.
+    window.orca.plugin?.on?.('reviews.changed', () => {
+      if (!isShown()) {
+        // asked again when the panel is back, not from every hidden one now; a lookup on its way is dropped
+        Object.assign(state.branchMr, { at: 0, pending: false, seq: state.branchMr.seq + 1 })
+        const old = () => {
+          if (state.reviews) state.reviews.at = 0
+          const kept = store.get('reviewsCache', null)
+          if (kept) store.set('reviewsCache', { ...kept, at: 0 })
+        }
+        old()
+        reviewsLoading?.then(old, () => {}) // a list on its way may carry the older answer: it is old too
+        return
+      }
+      loadBranchMr({ force: true })
+      // after a list request already on its way, which may carry the older answer
+      Promise.resolve(reviewsLoading).catch(() => {}).then(() => loadReviews(true)).then(() => state.tab === 'reviews' && renderView({ force: true }), () => {})
+    })
   } catch {}
   setTimeout(() => request('ui.pending', {}).then((p) => p && applyUi(p), () => {}), 800)
 }

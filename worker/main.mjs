@@ -3349,15 +3349,41 @@ async function orcaRemotes(orca) {
 
 // One answer shared for 45 s, and one load in flight at a time: the status bar poll and an open
 // MR / PR tab ask for the same list, so GitHub and GitLab are asked once, not twice.
-const listShared = new Map() // key → { at, p }
+const listShared = new Map() // key → { at, p, value, behind }
+/** The list for a repository. An answer is shared for 45 s; after that the last one still answers at once and a new one
+ * is read behind it (the panel is told when it differs), so a tab opened later does not wait for GitHub and GitLab.
+ * wait: the caller needs what the hosts say now (the poll). fresh: the Refresh button, past the shared answer.
+ * shortcut: after an account switch the last list of the previous account shows until the read behind it ends (seconds); key the entries by account if that matters. */
 function reviewsList(orca, repo, opts = {}) {
-  const key = `${repo || ''}|${opts.page || 1}|${!!opts.mergedOnly}|${!!opts.merged}|${opts.fresh ? Date.now() : ''}`
+  // per machine: the same path on two servers is two repositories
+  const key = hostKey(`${repo || ''}|${opts.page || 1}|${!!opts.mergedOnly}|${!!opts.merged}`)
   const hit = listShared.get(key)
-  if (hit && Date.now() - hit.at < (process.env.GITX_REVIEWS_POLL ? 0 : 45_000)) return hit.p
-  const p = reviewsListUncached(orca, repo, opts)
-  remember(listShared, key, { at: Date.now(), p }, 20)
-  p.catch(() => listShared.delete(key))
-  return p
+  const age = hit ? Date.now() - hit.at : Infinity
+  if (hit && !opts.fresh && age < (process.env.GITX_REVIEWS_POLL ? 0 : 45_000)) return hit.p
+  const read = () => {
+    const entry = { at: Date.now(), p: reviewsListUncached(orca, repo, opts), value: hit?.value }
+    remember(listShared, key, entry, 20)
+    entry.p.then(
+      (v) => (entry.value = v),
+      () => listShared.get(key) === entry && (entry.value ? (entry.at = 0) : listShared.delete(key)) // a failed read: the last list stays, and the next call reads again
+    )
+    return entry
+  }
+  // GITX_REVIEWS_POLL (tests): nothing is shared, each call reads
+  if (!hit?.value || opts.fresh || opts.wait || opts.mergedOnly || process.env.GITX_REVIEWS_POLL) return read().p
+  if (!hit.behind) {
+    hit.behind = true
+    reviewsListUncached(orca, repo, opts)
+      .then((v) => {
+        if (listShared.get(key) !== hit) return // cleared meanwhile (an approval, a merge): that read is the newer one
+        remember(listShared, key, { at: Date.now(), p: Promise.resolve(v), value: v }, 20)
+        const shown = (r) => JSON.stringify([r.items, r.errors, r.providers]) // what the panel draws: an error or a sign-in that changed counts too
+        if (shown(v) !== shown(hit.value)) orca.panels.post?.('reviews.changed', {})
+      })
+      .catch(() => {})
+      .finally(() => (hit.behind = false))
+  }
+  return Promise.resolve(hit.value) // the last list stays the answer until the read behind it ends
 }
 async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, merged = mergedOnly } = {}) {
   const where = await repoWhere(repo)
@@ -5187,7 +5213,7 @@ Click to open Git Control`
     if (reviewsBusy || !orca.host.has('statusBar.update')) return
     reviewsBusy = true
     try {
-      const { items, providers } = await reviewsList(orca)
+      const { items, providers } = await reviewsList(orca, undefined, { wait: true })
       if (!providers.some((p) => p.signedIn)) return orca.host.call('statusBar.update', { id: 'reviews', visible: false }).catch(() => {})
       // waiting for me: asked of me or assigned, not mine, not approved by me yet (as the panel counts it)
       const waiting = items.filter((i) => i.state === 'open' && (i.roles.includes('review') || i.roles.includes('assigned')) && !(i.me && i.author === i.me) && !i.roles.includes('mine') && !i.myApproved)
