@@ -50,6 +50,16 @@ try {
   execFileSync('git', ['commit', '-qm', 'Other project'], { cwd: repo2 })
   let focusedRepo = repo
   let slowStatus = 0
+  // a git answer held back until the test lets it go, to put two answers in a set order
+  const hold = {} // op → { repo, wait }
+  const heldState = {} // op → 'asked' | 'answered'
+  const gate = (op, forRepo) => {
+    let open
+    const let_ = () => ((hold[op] = null), open())
+    hold[op] = { repo: forRepo, wait: new Promise((r) => (open = r)), open: let_ }
+    heldState[op] = null
+    return let_
+  }
   let slowReviews = 0
   let rewrite = null // { from, to }: requests naming the locator `from` run on the local repository `to`, except the ones recorded as sent
   const RAW = new Set(['reviews.detail', 'reviews.act', 'reviews.queue'])
@@ -93,8 +103,15 @@ try {
     try {
       if (name === 'reviews.list') return (slowReviews && (await new Promise((res) => setTimeout(res, slowReviews))), { out: fakeReviews })
       if (slowStatus && name === 'git' && input?.op === 'status') await new Promise((res) => setTimeout(res, slowStatus))
+      const held = name === 'git' && hold[input?.op]?.repo === input.repo ? input.op : null
+      if (held) {
+        heldState[held] = 'asked'
+        await hold[held].wait
+      }
       if (rewrite && !RAW.has(name)) input = Object.fromEntries(Object.entries(input || {}).map(([k, v]) => [k, v === rewrite.from ? rewrite.to : v]))
-      return { out: await handlers[name](input) }
+      const out = await handlers[name](input)
+      if (held) heldState[held] = 'answered'
+      return { out }
     } catch (e) {
       return { error: e.message }
     }
@@ -138,6 +155,9 @@ try {
     } catch (e) {
       results.push([false, name])
       console.log('FAIL ', name, '\n     ', e.message)
+      // the next steps get the fixture as it was: no answer held back, the first project in focus
+      for (const op of Object.keys(hold)) hold[op]?.open()
+      focusedRepo = repo
       await page.screenshot({ path: path.join(SHOTS, 'side-FAIL.png') }).catch(() => {})
     }
   }
@@ -148,7 +168,8 @@ try {
   })
   await step('push count on the Push button (green arrow), toolbar fits', async () => {
     await until(() => page.$eval('#toolbar [data-op="push"] .tb-count', (c) => c.textContent.includes('18')), 'push 18')
-    const fit = await page.$eval('#toolbar [data-op="push"]', (b) => { const r = b.getBoundingClientRect(); const c = b.querySelector('.tb-count').getBoundingClientRect(); return c.right <= r.right - 2 && b.scrollWidth <= b.clientWidth + 1 })
+    // found and measured in one go: the toolbar is redrawn by the panel's own polls, and a button found a moment earlier may be gone
+    const fit = await page.evaluate(() => { const b = document.querySelector('#toolbar [data-op="push"]'); const r = b.getBoundingClientRect(); const c = b.querySelector('.tb-count').getBoundingClientRect(); return c.right <= r.right - 2 && b.scrollWidth <= b.clientWidth + 1 })
     if (!fit) throw new Error('the push count runs outside its button')
     // every toolbar button inside the panel, at a few sidebar widths
     for (const w of [300, 340, 353, 400]) {
@@ -186,19 +207,66 @@ try {
     await page.setViewport({ width: 340, height: 820 })
   })
   await step('switching projects shows a loading skeleton, then the new project; coming back restores the tab', async () => {
+    const letStash = gate('stashList', repo) // app's Stash list is still on its way when the project changes
     await page.evaluate(() => [...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('Stash')).click())
-    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Stash')), 'on Stash')
+    await until(() => heldState.stashList === 'asked', 'Stash list asked for')
     focusedRepo = repo2
-    slowStatus = 1200
+    const letStatus = gate('status', repo2)
     await page.evaluate(() => document.querySelector('#toolbar [data-op="refresh"]').click())
     await until(() => page.$('.repo-loading').then(Boolean), 'skeleton while the other project loads', 4000)
-    slowStatus = 0
+    // the list of the project left behind lands now: it must not draw over the skeleton
+    letStash()
+    await until(() => heldState.stashList === 'answered', 'Stash list answered')
+    await new Promise((r) => setTimeout(r, 200))
+    if (!(await page.$('.repo-loading')) || (await page.$('.stash-form'))) throw new Error("the left project's Stash list drew over the loading skeleton")
+    letStatus()
     await until(() => page.$eval('#repoName', (e) => e.textContent === 'other'), 'other project shown')
-    if (await page.$('.repo-loading')) throw new Error('skeleton stayed after loading')
+    // the header can name the new project (any redraw of it does) before the slowed status answer clears the skeleton
+    await until(() => page.$('.repo-loading').then((x) => !x), 'skeleton gone after loading', 2000)
     focusedRepo = repo
     await page.evaluate(() => document.querySelector('#toolbar [data-op="refresh"]').click())
     await until(() => page.$eval('#repoName', (e) => e.textContent === 'app'), 'back to app', 15000)
     await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Stash')), 'remembered tab (Stash) for app')
+  })
+  await step("switching projects: the left project's commit list, arriving late, leaves the new project's commits alone", async () => {
+    const letLog = gate('log', repo)
+    await page.evaluate(() => [...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('History')).click())
+    await until(() => heldState.log === 'asked', "app's commits asked for")
+    focusedRepo = repo2
+    await page.evaluate(() => document.querySelector('#toolbar [data-op="refresh"]').click())
+    await until(() => page.$eval('#repoName', (e) => e.textContent === 'other'), 'other project shown')
+    await page.evaluate(() => [...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('History')).click())
+    await until(() => page.$$eval('.commit-row', (r) => r.length), "other's commits listed")
+    const rows = await page.$$eval('.commit-row', (r) => r.length)
+    letLog()
+    await until(() => heldState.log === 'answered', "app's commits answered")
+    await new Promise((r) => setTimeout(r, 200))
+    const after = await page.$$eval('.commit-row', (r) => r.length)
+    if (after !== rows) throw new Error(`other's commits went from ${rows} rows to ${after}`)
+    focusedRepo = repo
+    await page.evaluate(() => document.querySelector('#toolbar [data-op="refresh"]').click())
+    await until(() => page.$eval('#repoName', (e) => e.textContent === 'app'), 'back to app', 15000)
+  })
+  await step('no project in focus: a list still on its way does not draw over the empty page', async () => {
+    const letReflog = gate('reflog', repo)
+    await page.evaluate(() => [...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('Reflog')).click())
+    await until(() => heldState.reflog === 'asked', 'Reflog asked for')
+    const real = handlers['repo.resolve']
+    handlers['repo.resolve'] = async (i) => ({ ...(await real(i)), focused: null })
+    let drawnOver
+    try {
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="refresh"]').click())
+      await until(() => page.$eval('#main', (m) => m.textContent.includes('No repository for this workspace')), 'empty page')
+      letReflog()
+      await until(() => heldState.reflog === 'answered', 'Reflog answered')
+      await new Promise((r) => setTimeout(r, 200))
+      drawnOver = !(await page.$eval('#main', (m) => m.textContent.includes('No repository for this workspace')))
+    } finally {
+      handlers['repo.resolve'] = real
+    }
+    await page.evaluate(() => window.dispatchEvent(new Event('focus'))) // Refresh is off without a project: the panel looks again on focus
+    await until(() => page.$eval('#repoName', (e) => e.textContent === 'app'), 'back to app', 15000)
+    if (drawnOver) throw new Error("the left project's Reflog drew over the empty page")
   })
   await step('Review & MR fits the sidebar: one row per request, no sideways scroll', async () => {
     await page.evaluate(() => [...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('MR / PR')).click())
@@ -267,6 +335,25 @@ try {
   await step('branch row: +N', async () => {
     await ask({ eligible: true, kind: 'gitlab', items: [{ provider: 'gitlab', number: 15, title: 'b' }, { provider: 'gitlab', number: 12, title: 'a' }] })
     await rowIs((r) => r.pill === '!15 +1', 'pill !15 +1')
+  })
+  await step('branch row: a pill closed by hand gives the Create button back, and stays closed', async () => {
+    // urls of their own: what is closed here must not hide the pills of the steps below
+    const stale = [{ provider: 'gitlab', number: 15, title: 'b', url: 'https://gitlab.example.test/a/b/-/merge_requests/915' }, { provider: 'gitlab', number: 12, title: 'a', url: 'https://gitlab.example.test/a/b/-/merge_requests/912' }]
+    const close = () => page.evaluate(() => document.querySelector('#branchLine .mr-pill-x').click())
+    await ask({ eligible: true, kind: 'gitlab', items: stale })
+    await rowIs((r) => r.pill === '!15 +1', 'pill !15 +1')
+    const before = mr.n
+    await close()
+    await rowIs((r) => r.pill === '!12', 'the next one shows')
+    await until(() => mr.n > before, 'closing asks the host again')
+    await close()
+    await rowIs((r) => r.pill === null && r.button === 'Create MR', 'Create MR is back')
+    await ask({ eligible: true, kind: 'gitlab', items: stale }) // the host still lists them
+    await sleep(200)
+    const r = await row()
+    if (r.pill !== null || r.button !== 'Create MR') throw new Error('a closed pill came back: ' + JSON.stringify(r))
+    await ask({ eligible: true, kind: 'gitlab', items: [{ provider: 'gitlab', number: 16, title: 'c', url: 'https://gitlab.example.test/a/b/-/merge_requests/916' }, ...stale] })
+    await rowIs((r) => r.pill === '!16' && r.button === null, 'a new merge request shows its pill')
   })
   await step('branch row: nothing while pending', async () => {
     g('switch', '-qc', 'feature-y')

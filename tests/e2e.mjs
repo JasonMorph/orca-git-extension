@@ -236,7 +236,9 @@ await step('opens the graph with every branch and marks the checked-out one', as
 await step('graph columns: a header edge drags to resize, kept after reopening, double-click resets', async () => {
   await until(() => exists('.graph-head .col-grip'), 'column titles with resize handles')
   const widths = () => page.$eval('.commit-row', (r) => Object.fromEntries(['col-graph', 'commit-text', 'col-author', 'col-date', 'col-hash'].map((c) => [c, Math.round(r.querySelector('.' + c).getBoundingClientRect().width)])))
-  const gripAt = (col) => page.$eval(`.graph-head .${col} .col-grip`, (e) => { const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 } })
+  // found and measured in one go, once it has a size: the header is drawn again as the graph loads, and a handle
+  // found a moment earlier may already be gone (its place then reads as 0, 0)
+  const gripAt = (col) => until(() => page.evaluate((sel) => { const b = document.querySelector(sel)?.getBoundingClientRect(); return b?.width ? { x: b.x + b.width / 2, y: b.y + b.height / 2 } : null }, `.graph-head .${col} .col-grip`), `${col} handle`)
   async function drag(col, dx) {
     const p = await gripAt(col)
     await page.mouse.move(p.x, p.y)
@@ -606,7 +608,8 @@ await step('checkout with Reset discards changes (and untracked files) then swit
   await shot('11-checkout-reset')
   await submitDialog()
   await until(() => g('branch', '--show-current') === 'main', 'on main')
-  if (g('status', '--porcelain')) throw new Error('changes left after Reset: ' + g('status', '--porcelain'))
+  // untracked files are deleted after the switch, so the branch reads main a moment before they are gone
+  await until(() => !g('status', '--porcelain'), 'no changes left after Reset').catch(() => { throw new Error('changes left after Reset: ' + g('status', '--porcelain')) })
 })
 
 await step('checking out a diverged origin branch asks what to do (merge)', async () => {
@@ -811,7 +814,7 @@ const apiServer = http.createServer((req, res) => {
         return send(200, { iid: n, title: `MR ${n}`, description: '', state: api.merged.has(n) ? 'merged' : 'opened', author: { username: n === 13 ? 'me' : 'dev' }, source_branch: 's' + n, target_branch: 'main', sha: 'abc1234567', created_at: now, web_url: `https://gitlab2.example.test/team/app/-/merge_requests/${n}`, labels: [], reviewers: [], assignees: [], detailed_merge_status: 'mergeable', squash: false, force_remove_source_branch: true, head_pipeline: { status: 'success' }, user: { can_merge: true } })
     }
     if (req.method === 'GET' && u.pathname === '/api/v4/projects/5/merge_requests/11/notes')
-      return send(200, [{ system: true, body: 'added 1 commit', author: { username: 'dev' } }, { body: 'Looks good to me', author: { username: 'dev1' }, created_at: new Date().toISOString() }, { body: 'Rename this?', author: { username: 'qa' }, created_at: new Date().toISOString(), position: { new_path: 'src/a.js', new_line: 3 } }])
+      return send(200, [{ system: true, body: 'added 1 commit', author: { username: 'dev' } }, { body: 'Looks good to me', author: { username: 'dev1' }, created_at: new Date().toISOString() }, ...(api.lateNote ? [{ body: 'Landed later', author: { username: 'dev2' }, created_at: new Date().toISOString() }] : []), { body: 'Rename this?', author: { username: 'qa' }, created_at: new Date().toISOString(), position: { new_path: 'src/a.js', new_line: 3 } }])
     if (req.method === 'GET' && u.pathname === '/api/v4/projects/5/merge_requests/11/commits') return send(200, [{ id: 'abc1234567890', title: 'Add review change', author_name: 'Dev', created_at: new Date().toISOString() }])
     if (req.method === 'GET' && /merge_requests$/.test(u.pathname)) {
       const role = u.search.includes('reviewer_username') ? 'review' : u.search.includes('assignee_username') ? 'assigned' : u.search.includes('author_username') ? 'mine' : 'repo'
@@ -1117,6 +1120,14 @@ await step('Inbox (GitLab, saved Git login): to review, assigned, opened by me, 
   if (!side.includes('1 of 2') || !side.includes('dev1') || !side.includes('backend') || !side.includes('Opened by')) throw new Error('side: ' + side)
   const thread = await page.$eval('.mr-detail .mrd-thread', (x) => x.textContent)
   if (!thread.includes('Looks good to me') || !thread.includes('src/a.js:3') || thread.includes('added 1 commit')) throw new Error('activity: ' + thread)
+  // a comment that lands while the detail is open shows by itself (here: when the panel comes back into view),
+  // and only the Activity block is redrawn
+  await until(() => exists('.mr-detail .mrw'), 'merge widget before the re-read')
+  await page.$eval('.mr-detail .mrw', (x) => (x.dataset.kept = '1'))
+  api.lateNote = true
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await until(() => page.$eval('.mr-detail .mrd-thread', (x) => x.textContent.includes('Landed later')).catch(() => false), 'a comment that landed later shows without reopening', 20000)
+  if (!(await page.$eval('.mr-detail .mrw', (x) => x.dataset.kept === '1'))) throw new Error('the merge widget was redrawn by the comment re-read')
   await shot('11b-mr-detail')
   await phoneCheck('mr-detail')
   await clickText('.mrd-tab', 'Commits')
@@ -1385,7 +1396,8 @@ await step('conflicts page: one file incoming, one by AI, the rest "accept all c
   await until(() => readFileSync(path.join(repo, 'm1.txt'), 'utf8').includes('A1') && !g('diff', '--name-only', '--diff-filter=U').includes('m1.txt'), 'm1 took incoming')
   // one file: AI (a stand-in that merges both lines)
   fakes['ai.resolveFile'] = async ({ file }) => ({ text: readFileSync(path.join(repo, file), 'utf8').replace(/<<<<<<< .*\n([\s\S]*?)=======\n([\s\S]*?)>>>>>>> .*\n/g, '$1$2'), agent: 'Claude Code' })
-  await until(() => exists('.cf-file[data-path="m2.txt"]'), 'page reopened')
+  // the page drawn again with m1 resolved: a click on the one before it, while that operation still runs, is ignored
+  await until(() => page.evaluate(() => !!document.querySelector('.cf-file[data-path="m2.txt"]') && !document.querySelector('.cf-file[data-path="m1.txt"]:not(.cf-ok)')), 'page reopened with m1 resolved')
   await page.evaluate(() => [...document.querySelector('.cf-file[data-path="m2.txt"]').querySelectorAll('.btn')].find((b) => b.textContent.trim() === 'AI').click())
   await until(() => !g('diff', '--name-only', '--diff-filter=U').includes('m2.txt'), 'm2 resolved by AI', 20000)
   const m2 = readFileSync(path.join(repo, 'm2.txt'), 'utf8')

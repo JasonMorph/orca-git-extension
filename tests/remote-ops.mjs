@@ -437,14 +437,22 @@ try {
   const asks = () => fs.readFileSync(orcaLog, 'utf8').split('\n').filter((l) => l === 'worktree list env-1').length
   const realNow = Date.now
   const at = (ms) => (Date.now = () => realNow() + ms) // the worker runs in this process: its caches see this clock
+  // The minute starts here, not at the server's last ask somewhere above: on a slow machine (Windows) that one
+  // can be most of a minute old already, and the server was then rightly asked again.
+  const START = 5 * 60_000
+  const primed = asks()
+  at(START)
+  await handlers['repo.resolve']({})
+  for (let k = 0; k < 50 && asks() === primed; k++) await new Promise((r) => setTimeout(r, 100))
   const asked = asks()
+  ok(asked > primed, 'the paired server is asked again once its minute is over', `asked ${asked - primed} more`)
   fs.writeFileSync(path.join(repo, 'later.txt'), 'x\n')
   await op('stage', { files: ['later.txt'] }) // a change: the short-lived answers are dropped
-  at(15_000) // the 10 s workspace list is over, the minute is not
+  at(START + 15_000) // the 10 s workspace list is over, the minute is not
   const soon = await handlers['repo.resolve']({})
   ok(asks() === asked && soon.workspaces.some((w) => w.id === 'ws-paired'), 'a change to a repository does not ask the paired server again within the minute', `asked ${asks() - asked} more`)
   fs.writeFileSync(orcaSlow, '4000')
-  at(5 * 60_000)
+  at(START + 5 * 60_000)
   const t0 = performance.now()
   const slow = await handlers['repo.resolve']({})
   const took = Math.round(performance.now() - t0)

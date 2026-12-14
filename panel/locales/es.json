@@ -1398,6 +1398,7 @@
   "CI canceled": "CI cancelado",
   "{status} for {sha}. Click to see the pipeline.": "{status} para {sha}. Haz clic para ver el pipeline.",
   "Open {ref}: {title}": "Abrir {ref}: {title}",
+  "Hide {ref}": "Ocultar {ref}",
   "Create a {noun} for {branch}": "Crear un {noun} para {branch}",
   "Create MR": "Crear MR",
   "Create PR": "Crear PR",

@@ -2035,6 +2035,9 @@ body.compact .pc-ref, body.compact .pc-stages, body.compact .pc-by, .side-panel 
 /* the branch row's merge request pill is a button: same look as a pill, a hand cursor, the page's focus ring */
 .mr-pill { border: 0; font: inherit; font-size: 11px; font-weight: 600; height: 22px; gap: 4px; cursor: pointer; white-space: nowrap; color: var(--mod); background: color-mix(in srgb, var(--mod) 16%, transparent); }
 .mr-pill:hover { background: color-mix(in srgb, var(--mod) 28%, transparent); }
+.mr-pill-wrap { display: inline-flex; align-items: center; gap: 2px; }
+.mr-pill-x { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--t2); cursor: pointer; }
+.mr-pill-x:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 12%, transparent); }
 .mr-pair-note { color: var(--mod); }
 .mr-pair-note[hidden] { display: none; }
 .mr-target-ref { display: flex; align-items: center; gap: 6px; flex: 0 1 240px; min-width: 120px; }
