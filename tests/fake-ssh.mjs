@@ -9,6 +9,9 @@ import path from 'node:path'
 import { spawnSync, execFileSync } from 'node:child_process'
 
 const argv = process.argv.slice(2)
+// OpenSSH on Windows exits 255 without a word when it has no ProgramData (its system config) or, in some
+// builds, no USERPROFILE (issue #14); the stand-in does the same, and wants HOME elsewhere
+if ((process.platform === 'win32' ? ['ProgramData', 'USERPROFILE'] : ['HOME']).some((k) => !process.env[k])) process.exit(255)
 if (argv[0] === '-G') {
   const name = argv[1]
   const custom = process.env.FAKE_SSH_G ? JSON.parse(process.env.FAKE_SSH_G)[name] : null // per-test answers

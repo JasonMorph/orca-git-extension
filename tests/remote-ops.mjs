@@ -432,6 +432,27 @@ try {
     ok(logins() - before === 1 && outs.every((o) => o === 'hi'), 'a login shell without an answer is asked once; commands still run', `${logins() - before} ${outs}`)
   }
 
+  // Orca starts the worker with a short list of variables: no ProgramData, and in some versions no
+  // USERPROFILE or HOME. ssh gets them all the same (issue #14), on a host not reached before, so the
+  // first connection, the login PATH and the command all go through ssh.
+  {
+    const { baseEnv, remote, sshResolve } = await import(pathToFileURL(path.resolve(ROOT, '../worker/hosts.mjs')).href)
+    const gone = ['HOME', 'USERPROFILE', 'ProgramData', 'ALLUSERSPROFILE']
+    const saved = Object.fromEntries(gone.map((k) => [k, process.env[k]]))
+    for (const k of gone) delete process.env[k]
+    try {
+      const r = await remote('fresh-host', 'echo hi').catch((e) => ({ err: e.message }))
+      ok(r.code === 0 && r.out.toString().trim() === 'hi', 'ssh runs without HOME, USERPROFILE and ProgramData in the worker environment', JSON.stringify(r.err ?? r.out?.toString()))
+      const at = await sshResolve('office-alias')
+      ok(at?.hostname === '127.0.0.9', 'ssh -G too', JSON.stringify(at))
+      if (process.platform === 'win32' && saved.ProgramData) {
+        ok(baseEnv().ProgramData.toLowerCase() === saved.ProgramData.toLowerCase(), "the ProgramData filled in is this computer's", `${baseEnv().ProgramData} vs ${saved.ProgramData}`)
+      }
+    } finally {
+      for (const k of gone) if (saved[k] !== undefined) process.env[k] = saved[k]
+    }
+  }
+
   // A paired server is asked once a minute, however many changes are made meanwhile; a slow one never
   // holds up the list after its first answer. Last in the test: the clock is moved on, not waited for.
   const asks = () => fs.readFileSync(orcaLog, 'utf8').split('\n').filter((l) => l === 'worktree list env-1').length

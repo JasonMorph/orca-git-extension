@@ -4,18 +4,10 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { collect as collectProc, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
+import { baseEnv, collect as collectProc, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
 
-// Orca starts workers with a minimal environment. git (global config, credential helpers) and
-// the Orca CLI need the usual user folders, so fill in whatever is missing.
-const home = os.homedir()
-const BASE_ENV = { ...process.env }
-BASE_ENV.HOME ||= home
-if (process.platform === 'win32') {
-  BASE_ENV.USERPROFILE ||= home
-  BASE_ENV.APPDATA ||= path.join(home, 'AppData', 'Roaming')
-  BASE_ENV.LOCALAPPDATA ||= path.join(home, 'AppData', 'Local')
-}
+// Orca starts workers with a minimal environment: git and the Orca CLI get it with the missing folders filled in
+const BASE_ENV = baseEnv()
 
 const NET_TIMEOUT = 110_000 // panel requests time out at 120 s
 const LOCAL_TIMEOUT = 30_000

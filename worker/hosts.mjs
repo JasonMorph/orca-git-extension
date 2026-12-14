@@ -67,6 +67,29 @@ export const hpath = () => (currentHost() ? path.posix : path)
 // ---------- processes ----------
 
 /**
+ * The environment for the programs the worker runs. Orca starts workers with a short list of variables,
+ * which can leave out what they need: git (global config, credential helpers) and the Orca CLI want the
+ * user folders, and OpenSSH on Windows exits 255 without a word when it has no ProgramData (where its
+ * system config lives) or, in some builds, no USERPROFILE. Whatever is missing is filled in. Built at
+ * each call, from process.env as it is then.
+ */
+export function baseEnv() {
+  const env = { ...process.env }
+  const home = os.homedir()
+  const fill = (key, value) => {
+    if (!process.env[key]) env[key] = value // on Windows process.env finds the name in any case
+  }
+  fill('HOME', home)
+  if (process.platform === 'win32') {
+    fill('USERPROFILE', home)
+    fill('APPDATA', path.join(home, 'AppData', 'Roaming'))
+    fill('LOCALAPPDATA', path.join(home, 'AppData', 'Local'))
+    fill('ProgramData', process.env.ALLUSERSPROFILE || path.join(path.parse(process.env.SystemRoot || 'C:\\Windows').root, 'ProgramData'))
+  }
+  return env
+}
+
+/**
  * Run a program and collect its output. Never rejects: { code, out (Buffer), err, killedFor, spawnError }.
  * `maxBytes` stops it when stdout grows past that size.
  */
@@ -127,6 +150,11 @@ function controlOpts() {
   // %C is a hash of the connection: short enough for the socket path limit (104 bytes on macOS)
   return ['-o', 'ControlMaster=auto', '-o', `ControlPath=${path.join(dir, 'git-control-%C')}`, '-o', 'ControlPersist=300']
 }
+/**
+ * Run ssh on this machine, with the environment it needs (see baseEnv). `opts.env` and `opts.cwd` are
+ * not used: what a remote command needs is in its command line (commandLine).
+ */
+const ssh = (argv, opts = {}) => collect(SSH_BIN, argv, { ...opts, env: baseEnv(), cwd: undefined })
 const sshBaseArgs = () => [
   '-o', 'BatchMode=yes', // never wait for a password or a host key question nobody can answer
   '-o', 'ConnectTimeout=15',
@@ -196,7 +224,7 @@ export function sshConfigAliases(file = sshConfigFile(), seen = new Set()) {
 /** Where OpenSSH would connect for `name`: { hostname, port, user }, or null. */
 export async function sshResolve(name) {
   if (!name || name.startsWith('-')) return null
-  const r = await collect(SSH_BIN, ['-G', name], { timeout: 10_000, what: 'ssh -G' })
+  const r = await ssh(['-G', name], { timeout: 10_000, what: 'ssh -G' })
   if (r.code !== 0) return null
   const kv = {}
   for (const line of r.out.toString('utf8').split(/\r?\n/)) {
@@ -278,7 +306,7 @@ const connecting = new Map()
 function connect(dest) {
   let p = connecting.get(dest)
   if (!p) {
-    p = collect(SSH_BIN, [...sshBaseArgs(), dest, 'exit 0'], { timeout: 30_000, what: 'ssh' }).then((r) => {
+    p = ssh([...sshBaseArgs(), dest, 'exit 0'], { timeout: 30_000, what: 'ssh' }).then((r) => {
       if (r.spawnError) throw new HostError(r.spawnError.code === 'ENOENT' ? 'ssh was not found on PATH: Git Control needs OpenSSH to work on remote hosts' : r.spawnError.message)
       if (r.code !== 0) throw unreachable(dest, r.killedFor || r.err)
     })
@@ -301,7 +329,7 @@ function loginPath(dest) {
   const hit = loginPaths.get(dest)
   if (hit && Date.now() - hit.at < hit.ms) return hit.p
   const ask = `"$SHELL" -l -i -c ${shq('printf "\\n<gc-path>%s</gc-path>\\n" "$PATH"')} </dev/null 2>/dev/null`
-  const p = collect(SSH_BIN, [...sshBaseArgs(), dest, ask], { timeout: 8000, what: 'ssh' }).then((r) => r.out.toString('utf8').match(/<gc-path>([^\n]+)<\/gc-path>/)?.[1] || '', () => '')
+  const p = ssh([...sshBaseArgs(), dest, ask], { timeout: 8000, what: 'ssh' }).then((r) => r.out.toString('utf8').match(/<gc-path>([^\n]+)<\/gc-path>/)?.[1] || '', () => '')
   const entry = { at: Date.now(), p, ms: 30 * 60_000 }
   loginPaths.set(dest, entry)
   p.then((v) => v || (entry.ms = 5 * 60_000))
@@ -315,7 +343,7 @@ export async function remote(host, cmd, opts = {}) {
   const lp = await loginPath(dest)
   const release = await slot(dest)
   try {
-    const r = await collect(SSH_BIN, [...sshBaseArgs(), dest, lp ? `env PATH=${shq(lp)} sh -c ${shq(cmd)}` : cmd], { ...opts, env: undefined, cwd: undefined })
+    const r = await ssh([...sshBaseArgs(), dest, lp ? `env PATH=${shq(lp)} sh -c ${shq(cmd)}` : cmd], opts)
     if (r.code === 255 && !r.killedFor) {
       connecting.delete(dest) // the connection dropped: open it again next time
       throw unreachable(dest, r.err)
